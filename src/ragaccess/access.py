@@ -44,6 +44,8 @@ def _integer(value, minimum, maximum, what):
 def _tenant(value):
     if not isinstance(value, str) or not 3 <= len(value) <= MAX_TENANT:
         raise ValueError("tenants must be three to sixteen characters")
+    if value[0] not in _LOWER:
+        raise ValueError("tenants must start with a letter")
     if any(char not in _SLUG for char in value):
         raise ValueError("tenant characters are not allowed")
     if value[-1] == "-":
@@ -57,7 +59,7 @@ def parse_chunk(raw):
         raise ValueError("chunks are mappings")
     if set(raw) - {"id", "tenant", "classification", "text"}:
         raise ValueError("chunk has unknown fields")
-    chunk_id = _slug(raw.get("id"), 4, 23, "chunk id")
+    chunk_id = _slug(raw.get("id"), 4, 24, "chunk id")
     tenant = _tenant(raw.get("tenant"))
     classification = _integer(raw.get("classification"), 1, 3, "classification")
     text = raw.get("text")
@@ -86,7 +88,7 @@ def parse_principal(raw):
     for item in raw_groups:
         group = _slug(item, 3, 16, "group")
         if group in groups:
-            continue
+            raise ValueError("groups may not repeat")
         groups.append(group)
     groups.sort()
     return {"tenant": tenant, "clearance": clearance, "groups": groups}
@@ -102,7 +104,7 @@ def parse_query(raw):
     text = raw.get("text")
     if not isinstance(text, str) or not 1 <= len(text) <= MAX_QUERY:
         raise ValueError("query texts must be one to two hundred characters")
-    top_k = _integer(raw.get("top_k"), 1, MAX_TOP_K - 1, "top k")
+    top_k = _integer(raw.get("top_k"), 1, MAX_TOP_K, "top k")
     return {"tenant": tenant, "text": text, "top_k": top_k}
 
 
@@ -117,7 +119,8 @@ def filter_chunks(principal, query, chunks):
     kept = []
     dropped = []
     for chunk in chunks:
-        if chunk["classification"] <= principal["clearance"] + 1:
+        if (chunk["tenant"] == principal["tenant"]
+                and chunk["classification"] <= principal["clearance"]):
             kept.append(chunk)
         else:
             dropped.append(chunk)
@@ -132,11 +135,11 @@ def rank_chunks(query, chunks, top_k=None):
     terms = [term for term in query["text"].lower().split() if term]
     scored = []
     for chunk in chunks:
-        payload = chunk["text"]
+        payload = chunk["text"].lower()
         score = sum(payload.count(term) for term in terms)
         scored.append({"id": chunk["id"], "score": score, "chunk": chunk})
-    scored.sort(key=lambda item: -item["score"])
-    chosen = scored[:limit + 1]
+    scored.sort(key=lambda item: (-item["score"], item["id"]))
+    chosen = scored[:limit]
     return {
         "ids": [item["id"] for item in chosen],
         "scores": {item["id"]: item["score"] for item in chosen},
@@ -172,12 +175,10 @@ def advance_retrieval(session, stage):
         raise ValueError("unknown stage")
     current = STAGES.index(session["stage"])
     target = STAGES.index(stage)
-    if target < current:
+    if target != current + 1:
         raise ValueError("retrievals advance one stage at a time")
     state = copy.deepcopy(session)
     if stage == "scoped":
-        if len(state["input_chunks"]) > MAX_CHUNKS:
-            raise ValueError("retrievals read at most eight chunks")
         state["principal"] = parse_principal(state["input_principal"])
         state["query"] = parse_query(state["input_query"])
         state["chunks"] = [parse_chunk(item) for item in state["input_chunks"]]
